@@ -1,0 +1,50 @@
+# Owner-only. Builds kit.pyz for a release-N tag and attaches kit.pyz and kit.pyz.sha256 to its GitHub release.
+name: kit release
+on:
+  push:
+    tags: ["release-*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build, e.g. release-4"
+        required: true
+permissions:
+  contents: write
+concurrency:
+  group: kit-release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - run: echo "$TAG" | grep -Eq '^release-[0-9]+$' || { echo "tag $TAG is not release-N"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - name: Python 3.9 (uv; setup-python has no 3.9 for this Ubuntu)
+        uses: astral-sh/setup-uv@v6
+      - run: uv python install 3.9 && echo "$(dirname "$(uv python find 3.9)")" >> "$GITHUB_PATH"
+      - run: python3 --version | grep -q "^Python 3\.9\."
+      - name: Tests
+        run: cd tests && python3 -m unittest discover -s .
+      - name: Build kit.pyz twice and compare
+        run: |
+          mkdir -p dist
+          python3 scripts/build_pyz.py --version "$TAG" --out dist/kit.pyz
+          python3 scripts/build_pyz.py --version "$TAG" --out "$RUNNER_TEMP/again.pyz"
+          cmp dist/kit.pyz "$RUNNER_TEMP/again.pyz"
+          python3 dist/kit.pyz --help | head -1 | grep -q "^kit $TAG:"
+          (cd dist && sha256sum kit.pyz > kit.pyz.sha256 && cat kit.pyz.sha256)
+      - name: Attach to the GitHub release
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/kit.pyz dist/kit.pyz.sha256 --clobber
+          else
+            gh release create "$TAG" dist/kit.pyz dist/kit.pyz.sha256 --verify-tag --title "$TAG" \
+              --notes "kit.pyz for $TAG. Upgrade a project with: kit upgrade --to $TAG --source https://github.com/$GH_REPO/releases/download"
+          fi
